@@ -1,13 +1,17 @@
 import * as Location from 'expo-location';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Alert, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
-import { SafeAreaView } from 'react-native-safe-area-context';
+import { Alert, Animated, Easing, KeyboardAvoidingView, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { StatusBar } from 'expo-status-bar';
 import LiveMap, { MapItem } from '../../../components/LiveMap';
 import RippleButton from '../../../components/RippleButton';
 import { useAuth } from '../../../context/AuthContext';
 import { Junction, supabase } from '../../../lib/supabase';
 import { C } from '../../../lib/theme';
-import AmbulanceRoad, { LogoMark } from '../../../components/AmbulanceRoad';
+import AmbulanceRoad from '../../../components/AmbulanceRoad';
+
+// Header colour: same brighter blood-red as the police screen. Change this one value to tune it.
+const HEADER_BG = '#4c000b';
 
 const DEVICE_NAME = 'siren1'; // must match DEVICE_NAME in the ESP32 code
 
@@ -34,14 +38,32 @@ async function triggerSiren(): Promise<boolean> {
   } catch (e) {
     console.log('ESP32 not reachable', e);
     return false;
+    
   }
 }
 
 type Phase = 'idle' | 'select' | 'active';
 type SirenStatus = 'pending' | 'ok' | 'fail';
 
+/* blinking red strip on top of the emergency card (UI only) */
+function BlinkStrip() {
+  const v = useRef(new Animated.Value(1)).current;
+  useEffect(() => {
+    const l = Animated.loop(
+      Animated.sequence([
+        Animated.timing(v, { toValue: 0.25, duration: 450, useNativeDriver: true }),
+        Animated.timing(v, { toValue: 1, duration: 450, useNativeDriver: true }),
+      ])
+    );
+    l.start();
+    return () => l.stop();
+  }, [v]);
+  return <Animated.View style={[s.blinkStrip, { opacity: v }]} />;
+}
+
 export default function Driver() {
   const { profile, signOut } = useAuth();
+  const insets = useSafeAreaInsets();
   const [phase, setPhase] = useState<Phase>('idle');
   const [junctions, setJunctions] = useState<Junction[]>([]);
   const [selected, setSelected] = useState<string[]>([]);
@@ -162,81 +184,312 @@ export default function Driver() {
     : sirenStatus === 'fail' ? 'Siren module: not reachable ⚠️'
     : 'Siren module: contacting…';
 
+  const sirenBg =
+    sirenStatus === 'ok' ? C.green
+    : sirenStatus === 'fail' ? '#C77700'
+    : 'rgba(255,255,255,0.18)';
+
+  const initial = (profile?.full_name || profile?.email || '?').trim().charAt(0).toUpperCase();
+
   return (
-    <SafeAreaView style={s.safe}>
-                  <AmbulanceRoad />
-      <View style={s.header}>
-        <View>
-          <Text style={s.hi}>Driver</Text>
-          <Text style={s.name}>{profile?.full_name || profile?.email}</Text>
+    <View style={s.root}>
+      <StatusBar style="light" />
+      {phase === 'idle' && <AmbulanceRoad />}
+
+      {/* ---------- header ---------- */}
+      <View style={[s.header, { paddingTop: insets.top + 12 }]}>
+        <View style={s.headerRow}>
+          <View style={s.headerLeft}>
+            <View style={s.avatar}><Text style={s.avatarText}>{initial}</Text></View>
+            <View style={{ flexShrink: 1 }}>
+              <Text style={s.hi}>Ambulance Driver</Text>
+              <Text style={s.name} numberOfLines={1}>{profile?.full_name || profile?.email}</Text>
+            </View>
+          </View>
+          <Pressable onPress={signOut} style={({ pressed }) => [s.logoutBtn, pressed && { opacity: 0.7 }]}>
+            <Text style={s.logout}>Logout</Text>
+          </Pressable>
         </View>
-        <Pressable onPress={signOut}><Text style={s.logout}>Logout</Text></Pressable>
       </View>
 
+      {/* ---------- idle: SOS ---------- */}
       {phase === 'idle' && (
-        <View style={s.center}>
-          <RippleButton label="SOS" sub="TAP IN EMERGENCY" onPress={onSOS} />
+        <View style={{ flex: 1, paddingHorizontal: 18, paddingTop: 18 }}>
+          <Text style={s.heading}>Ready to respond</Text>
+          <Text style={s.headingSub}>Press SOS to see the siren-equipped junctions on your route.</Text>
+          <View style={[s.center, { paddingBottom: 130 }]}>
+            <RippleButton label="SOS" sub="TAP IN EMERGENCY" onPress={onSOS} />
+          </View>
         </View>
       )}
 
+      {/* ---------- select junctions + destination ---------- */}
       {phase === 'select' && (
-        <ScrollView contentContainerStyle={{ padding: 16, gap: 12 }} keyboardShouldPersistTaps="handled">
-          <Text style={s.title}>Junctions with sirens</Text>
-          <Text style={s.hint}>Select the ones on your route</Text>
-          <LiveMap items={mapItems} height={220} />
-          {junctions.map((j) => {
-            const on = selected.includes(j.id);
-            return (
-              <Pressable key={j.id} onPress={() => toggle(j.id)} style={[s.row, on && s.rowOn]}>
-                <Text style={[s.rowText, on && { color: '#fff' }]}>{on ? '✓  ' : ''}{j.name}</Text>
-              </Pressable>
-            );
-          })}
-          <TextInput style={s.input} placeholder="Destination hospital" placeholderTextColor={C.muted}
-            value={destination} onChangeText={setDestination} />
-          <Pressable style={s.start} onPress={startEmergency} disabled={busy}>
-            <Text style={s.startText}>{busy ? 'STARTING…' : 'START EMERGENCY'}</Text>
-          </Pressable>
-          <Pressable onPress={() => setPhase('idle')}><Text style={s.cancel}>Cancel</Text></Pressable>
-        </ScrollView>
+        <KeyboardAvoidingView style={{ flex: 1 }} behavior="padding">
+          <ScrollView
+            contentContainerStyle={{ padding: 16, gap: 12, paddingBottom: insets.bottom + 28 }}
+            keyboardShouldPersistTaps="handled"
+            showsVerticalScrollIndicator={false}>
+            <View style={s.titleRow}>
+              <View style={{ flex: 1 }}>
+                <Text style={s.title}>Junctions with sirens</Text>
+                <Text style={s.hint}>Select the ones on your route</Text>
+              </View>
+              <View style={s.countPill}>
+                <Text style={s.countText}>{selected.length} selected</Text>
+              </View>
+            </View>
+
+            <View style={s.mapWrap}>
+              <LiveMap items={mapItems} height={220} />
+            </View>
+
+            {junctions.map((j) => {
+              const on = selected.includes(j.id);
+              return (
+                <Pressable
+                  key={j.id}
+                  onPress={() => toggle(j.id)}
+                  style={({ pressed }) => [s.row, on && s.rowOn, pressed && { opacity: 0.85 }]}>
+                  <View style={[s.rowIcon, on && s.rowIconOn]}><Text style={{ fontSize: 18 }}>🚦</Text></View>
+                  <View style={{ flex: 1 }}>
+                    <Text style={[s.rowName, on && { color: C.maroon }]}>{j.name}</Text>
+                    <Text style={s.rowSub}>Siren-equipped junction</Text>
+                  </View>
+                  <View style={[s.check, on && s.checkOn]}>{on && <Text style={s.tick}>✓</Text>}</View>
+                </Pressable>
+              );
+            })}
+
+            <Text style={s.fieldLabel}>Where are you taking the patient?</Text>
+            <View style={s.inputWrap}>
+              <Text style={{ fontSize: 20 }}>🏥</Text>
+              <TextInput
+                style={s.inputInner}
+                placeholder="Destination hospital"
+                placeholderTextColor={C.muted}
+                value={destination}
+                onChangeText={setDestination}
+              />
+            </View>
+
+            <Pressable
+              style={({ pressed }) => [s.start, busy && { opacity: 0.7 }, pressed && { opacity: 0.9 }]}
+              onPress={startEmergency}
+              disabled={busy}>
+              <Text style={s.startText}>{busy ? 'STARTING…' : '🚨 START EMERGENCY'}</Text>
+            </Pressable>
+            <Pressable onPress={() => setPhase('idle')}><Text style={s.cancel}>Cancel</Text></Pressable>
+          </ScrollView>
+        </KeyboardAvoidingView>
       )}
 
+      {/* ---------- emergency active ---------- */}
       {phase === 'active' && (
-        <ScrollView contentContainerStyle={{ padding: 16, gap: 12 }}>
+        <ScrollView
+          contentContainerStyle={{ padding: 16, gap: 14, paddingBottom: insets.bottom + 28 }}
+          showsVerticalScrollIndicator={false}>
           <View style={s.banner}>
-            <Text style={s.bannerTitle}>🚨 EMERGENCY ACTIVE</Text>
-            <Text style={s.bannerSub}>To: {destination}</Text>
-            <Text style={s.bannerSub}>Sirens triggered at {selected.length || 'default'} junction(s)</Text>
-            <Text style={s.bannerSub}>{sirenText}</Text>
+            <BlinkStrip />
+            <View style={s.bannerTop}>
+              <Text style={s.siren}>🚨</Text>
+              <View style={{ flex: 1 }}>
+                <Text style={s.bannerTitle}>EMERGENCY ACTIVE</Text>
+                <Text style={s.bannerTag}>Police and sirens alerted</Text>
+              </View>
+            </View>
+
+            <View style={s.infoPanel}>
+              <View style={s.infoRow}>
+                <Text style={s.infoKey}>To</Text>
+                <Text style={s.infoVal}>{destination}</Text>
+              </View>
+              <View style={s.rowDivider} />
+              <View style={s.infoRow}>
+                <Text style={s.infoKey}>Sirens</Text>
+                <Text style={s.infoVal}>{selected.length || 'default'} junction(s)</Text>
+              </View>
+            </View>
+
+            <View style={[s.sirenPill, { backgroundColor: sirenBg }]}>
+              <Text style={s.sirenPillText}>{sirenText}</Text>
+            </View>
           </View>
-          <LiveMap items={mapItems} height={360} />
-          <Pressable style={s.end} onPress={endTrip}>
+
+          <View style={s.mapHeader}>
+            <Text style={s.mapTitle}>Live map</Text>
+            <View style={s.livePill}>
+              <View style={s.liveDot} />
+              <Text style={s.liveText}>LIVE</Text>
+            </View>
+          </View>
+          <View style={s.mapWrap}>
+            <LiveMap items={mapItems} height={360} />
+          </View>
+
+          <Pressable style={({ pressed }) => [s.end, pressed && { opacity: 0.9 }]} onPress={endTrip}>
             <Text style={s.startText}>END TRIP / RESET ALERTS</Text>
           </Pressable>
         </ScrollView>
       )}
-    </SafeAreaView>
+    </View>
   );
 }
 
 const s = StyleSheet.create({
-  safe: { flex: 1, backgroundColor: C.peach },
-  header: { flexDirection: 'row', justifyContent: 'space-between', padding: 16, alignItems: 'center' },
-  hi: { color: C.muted, fontWeight: '700' },
-  name: { color: C.maroon, fontSize: 20, fontWeight: '900' },
-  logout: { color: C.maroon, fontWeight: '800' },
+  root: { flex: 1, backgroundColor: C.peach },
+
+  /* header */
+  header: {
+    backgroundColor: HEADER_BG,
+    paddingHorizontal: 18,
+    paddingBottom: 22,
+    borderBottomLeftRadius: 28,
+    borderBottomRightRadius: 28,
+    elevation: 8,
+    shadowColor: C.maroonDark,
+    shadowOpacity: 0.3,
+    shadowRadius: 10,
+    shadowOffset: { width: 0, height: 4 },
+  },
+  headerRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
+  headerLeft: { flexDirection: 'row', alignItems: 'center', gap: 12, flexShrink: 1 },
+  avatar: {
+    width: 48,
+    height: 48,
+    borderRadius: 24,
+    backgroundColor: '#fff',
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: 3,
+    borderColor: 'rgba(255,255,255,0.4)',
+  },
+  avatarText: { color: C.maroon, fontWeight: '900', fontSize: 20 },
+  hi: { color: '#FFD9CC', fontWeight: '700', fontSize: 11, letterSpacing: 1, textTransform: 'uppercase' },
+  name: { color: '#fff', fontSize: 19, fontWeight: '900' },
+  logoutBtn: {
+    paddingVertical: 8,
+    paddingHorizontal: 14,
+    borderRadius: 20,
+    backgroundColor: 'rgba(255,255,255,0.15)',
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.45)',
+  },
+  logout: { color: '#fff', fontWeight: '800' },
+
+  /* idle */
+  heading: { color: C.maroon, fontSize: 24, fontWeight: '900', marginTop: 8 },
+  headingSub: { color: C.muted, fontWeight: '600', marginTop: 4, marginBottom: 8 },
   center: { flex: 1, alignItems: 'center', justifyContent: 'center' },
+
+  /* select */
+  titleRow: { flexDirection: 'row', alignItems: 'center', gap: 12 },
   title: { color: C.maroon, fontSize: 22, fontWeight: '900' },
-  hint: { color: C.muted, marginBottom: 4 },
-  row: { backgroundColor: '#fff', borderRadius: 12, padding: 16, borderWidth: 2, borderColor: C.peachDark },
-  rowOn: { backgroundColor: C.maroon, borderColor: C.maroon },
-  rowText: { color: C.text, fontWeight: '700', fontSize: 16 },
-  input: { backgroundColor: '#fff', borderRadius: 12, padding: 14, fontSize: 16, color: C.text, borderWidth: 2, borderColor: C.peachDark },
-  start: { backgroundColor: C.maroon, borderRadius: 14, padding: 18, alignItems: 'center' },
-  end: { backgroundColor: C.maroonDark, borderRadius: 14, padding: 18, alignItems: 'center' },
+  hint: { color: C.muted, fontWeight: '600', marginTop: 2 },
+  countPill: {
+    backgroundColor: '#fff',
+    paddingVertical: 6,
+    paddingHorizontal: 12,
+    borderRadius: 14,
+    borderWidth: 2,
+    borderColor: C.peachDark,
+  },
+  countText: { color: C.maroon, fontWeight: '800', fontSize: 12 },
+  mapWrap: {
+    borderRadius: 22,
+    overflow: 'hidden',
+    elevation: 3,
+    backgroundColor: '#fff',
+    borderWidth: 3,
+    borderColor: '#fff',
+  },
+  row: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    padding: 12,
+    borderRadius: 16,
+    backgroundColor: '#fff',
+    borderWidth: 2,
+    borderColor: 'transparent',
+    elevation: 1,
+  },
+  rowOn: { backgroundColor: '#FFF1EC', borderColor: C.maroon },
+  rowIcon: {
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    backgroundColor: C.peach,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  rowIconOn: { backgroundColor: '#fff' },
+  rowName: { color: C.text, fontSize: 16, fontWeight: '800' },
+  rowSub: { color: C.muted, fontSize: 12, fontWeight: '600', marginTop: 1 },
+  check: {
+    width: 26,
+    height: 26,
+    borderRadius: 8,
+    borderWidth: 2,
+    borderColor: C.peachDark,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  checkOn: { backgroundColor: C.maroon, borderColor: C.maroon },
+  tick: { color: '#fff', fontSize: 14, fontWeight: '900' },
+  fieldLabel: { color: C.maroon, fontWeight: '800', fontSize: 15, marginTop: 6 },
+  inputWrap: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    backgroundColor: '#fff',
+    borderRadius: 16,
+    paddingHorizontal: 14,
+    borderWidth: 2,
+    borderColor: C.peachDark,
+  },
+  inputInner: { flex: 1, paddingVertical: 14, fontSize: 16, color: C.text },
+  start: {
+    backgroundColor: C.maroon,
+    borderRadius: 16,
+    padding: 18,
+    alignItems: 'center',
+    elevation: 6,
+    shadowColor: C.maroonDark,
+    shadowOpacity: 0.3,
+    shadowRadius: 8,
+    shadowOffset: { width: 0, height: 4 },
+  },
+  end: { backgroundColor: C.maroonDark, borderRadius: 16, padding: 18, alignItems: 'center', elevation: 4 },
   startText: { color: '#fff', fontWeight: '900', letterSpacing: 1, fontSize: 16 },
   cancel: { color: C.maroon, textAlign: 'center', fontWeight: '700', padding: 8 },
-  banner: { backgroundColor: C.maroon, borderRadius: 16, padding: 16, gap: 4 },
-  bannerTitle: { color: '#fff', fontSize: 20, fontWeight: '900' },
-  bannerSub: { color: C.peach, fontWeight: '600' },
+
+  /* active */
+  banner: { backgroundColor: C.maroon, borderRadius: 22, padding: 18, gap: 14, elevation: 8, overflow: 'hidden' },
+  blinkStrip: { position: 'absolute', top: 0, left: 0, right: 0, height: 5, backgroundColor: '#FF5252' },
+  bannerTop: { flexDirection: 'row', alignItems: 'center', gap: 12, marginTop: 4 },
+  siren: { fontSize: 34 },
+  bannerTitle: { color: '#fff', fontSize: 20, fontWeight: '900', letterSpacing: 0.5 },
+  bannerTag: { color: '#FFB4A8', fontWeight: '700', fontSize: 13, marginTop: 2 },
+  infoPanel: { backgroundColor: 'rgba(255,255,255,0.12)', borderRadius: 14, paddingHorizontal: 14, paddingVertical: 6 },
+  infoRow: { flexDirection: 'row', justifyContent: 'space-between', gap: 12, paddingVertical: 8 },
+  rowDivider: { height: 1, backgroundColor: 'rgba(255,255,255,0.18)' },
+  infoKey: { color: '#FFD9CC', fontWeight: '700' },
+  infoVal: { color: '#fff', fontWeight: '800', flexShrink: 1, textAlign: 'right' },
+  sirenPill: { alignSelf: 'flex-start', paddingVertical: 8, paddingHorizontal: 14, borderRadius: 14 },
+  sirenPillText: { color: '#fff', fontWeight: '800' },
+
+  mapHeader: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginTop: 4 },
+  mapTitle: { color: C.maroon, fontSize: 18, fontWeight: '900' },
+  livePill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    backgroundColor: '#fff',
+    paddingVertical: 4,
+    paddingHorizontal: 10,
+    borderRadius: 12,
+  },
+  liveDot: { width: 8, height: 8, borderRadius: 4, backgroundColor: '#E53935' },
+  liveText: { color: C.maroon, fontWeight: '900', fontSize: 11, letterSpacing: 1 },
 });
